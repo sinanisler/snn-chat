@@ -24,10 +24,86 @@ var SNN_D = {
 var D = SNN_D;
 
 // ── Side Panel Behavior ───────────────────────────────────────────
-// Open side panel when user clicks the extension icon
-chrome.sidePanel
-  .setPanelBehavior({ openPanelOnActionClick: true })
-  .catch((error) => D.error('Side panel setup:', error));
+// Two modes, chosen in Settings (storage.sync `snn_panel_per_tab`):
+//
+//  • Per-tab (DEFAULT, like Gemini in Chrome): clicking the icon opens a
+//    panel for THAT tab only. Each tab gets its own panel instance (a
+//    tab-specific side panel with ?tabId=N in its URL), which Chrome shows
+//    only while that tab is active and keeps alive while it's hidden — so
+//    every tab has its own chat, and a running task is never interrupted
+//    by looking at another tab. Other tabs show no panel until opened.
+//  • Shared: one panel for the whole window that follows the active tab
+//    (the original behaviour).
+const PANEL_PATH = 'sidebar/sidepanel.html';
+const PANEL_MODE_KEY = 'snn_panel_per_tab';
+const PANEL_TABS_KEY = 'snn_panel_tabs'; // tab ids that have their own panel
+// Kept in memory because sidePanel.open() must run synchronously inside the
+// user-gesture handler — there is no time to read storage first. Defaults
+// to per-tab until applyPanelMode() has read the setting.
+let _panelPerTab = true;
+
+async function applyPanelMode() {
+  try {
+    const data = await chrome.storage.sync.get(PANEL_MODE_KEY);
+    _panelPerTab = data[PANEL_MODE_KEY] !== false;
+    // Per-tab: the icon click is handled by action.onClicked (below), and
+    // the window-wide default panel is disabled so it never shows on tabs
+    // that weren't opened. Shared: Chrome opens the default panel itself.
+    await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: !_panelPerTab });
+    await chrome.sidePanel.setOptions({ path: PANEL_PATH, enabled: !_panelPerTab });
+    if (!_panelPerTab) {
+      // Leaving per-tab mode: give tabs that had their own panel the shared
+      // one back (a tab-specific option would otherwise keep overriding it).
+      const s = await chrome.storage.session.get(PANEL_TABS_KEY);
+      for (const tabId of (s[PANEL_TABS_KEY] || [])) {
+        chrome.sidePanel.setOptions({ tabId, path: PANEL_PATH, enabled: true }).catch(() => {});
+      }
+      await chrome.storage.session.remove(PANEL_TABS_KEY);
+    }
+    D.log('Panel mode applied', { perTab: _panelPerTab });
+  } catch (error) {
+    D.error('Side panel setup:', error?.message || error);
+  }
+}
+applyPanelMode();
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'sync' && changes[PANEL_MODE_KEY]) applyPanelMode();
+});
+
+// Per-tab mode: the icon opens (or re-shows) this tab's own panel.
+// Only fires when openPanelOnActionClick is false, i.e. in per-tab mode.
+chrome.action.onClicked.addListener((tab) => {
+  _openSidePanelForTab(tab);
+});
+
+// A closed tab's panel goes with it — forget the id.
+chrome.tabs.onRemoved.addListener(async (tabId) => {
+  try {
+    const s = await chrome.storage.session.get(PANEL_TABS_KEY);
+    const ids = s[PANEL_TABS_KEY] || [];
+    if (ids.includes(tabId)) {
+      await chrome.storage.session.set({ [PANEL_TABS_KEY]: ids.filter(id => id !== tabId) });
+    }
+  } catch (_) { /* ignore */ }
+});
+
+/**
+ * Per-tab mode opener. Both calls are made synchronously (setOptions is
+ * NOT awaited) so open() still runs inside the user gesture — awaiting
+ * first would make Chrome reject it.
+ */
+function _openTabPanel(tab) {
+  chrome.sidePanel.setOptions({ tabId: tab.id, path: `${PANEL_PATH}?tabId=${tab.id}`, enabled: true })
+    .catch((e) => D.warn('setOptions (per-tab) failed:', e?.message || e));
+  chrome.sidePanel.open({ tabId: tab.id })
+    .then(() => D.log('Per-tab side panel opened', { tabId: tab.id }))
+    .catch((e) => D.error('Per-tab sidePanel.open failed:', e?.message || e));
+  chrome.storage.session.get(PANEL_TABS_KEY).then((s) => {
+    const ids = s[PANEL_TABS_KEY] || [];
+    if (!ids.includes(tab.id)) chrome.storage.session.set({ [PANEL_TABS_KEY]: [...ids, tab.id] });
+  }).catch(() => {});
+}
 
 // ── Tab Tracking ──────────────────────────────────────────────────
 const CONTEXT_KEY = 'snn_page_context';
@@ -247,6 +323,12 @@ chrome.storage.onChanged.addListener((changes, area) => {
 async function _openSidePanelForTab(tab) {
   if (!tab?.id) {
     D.error('_openSidePanelForTab: no tab provided');
+    return;
+  }
+
+  // Per-tab mode (default): open this tab's own panel, nothing window-wide.
+  if (_panelPerTab) {
+    _openTabPanel(tab);
     return;
   }
 
@@ -614,11 +696,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.action === 'requestPageContent') {
-    chrome.tabs.query({ active: true, currentWindow: true }).then(([tab]) => {
-      if (tab?.id) {
-        chrome.tabs.sendMessage(tab.id, { action: 'extractContent' }).catch(() => {});
-      }
-    });
+    // A per-tab panel names its own tab; the shared panel means "active tab".
+    if (message.tabId) {
+      chrome.tabs.sendMessage(message.tabId, { action: 'extractContent' }).catch(() => {});
+    } else {
+      chrome.tabs.query({ active: true, currentWindow: true }).then(([tab]) => {
+        if (tab?.id) {
+          chrome.tabs.sendMessage(tab.id, { action: 'extractContent' }).catch(() => {});
+        }
+      });
+    }
   }
 
   // ── PDF Text Extraction ─────────────────────────────────────

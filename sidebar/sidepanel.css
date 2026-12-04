@@ -2451,3 +2451,55 @@ body.tts-enabled .sp-msg-action.tts-gen { display: inline-block; }
   background: rgba(128,128,128,0.08);
   border-radius: 6px;
 }
+
+/* ── Tasks running in other tabs (header chip + menu) ───────── */
+.sp-bg-tasks {
+  margin-left: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--sp-text);
+  background: var(--sp-context-bg);
+  border: 1px solid var(--sp-warning);
+  padding: 3px 8px;
+  border-radius: 10px;
+  cursor: pointer;
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 1;
+}
+.sp-bg-tasks:hover { background: var(--sp-btn-hover); }
+.sp-bg-tasks i { color: var(--sp-warning); margin-right: 3px; }
+.sp-bg-tasks-menu {
+  position: fixed;
+  z-index: 1000;
+  min-width: 220px;
+  max-width: calc(100vw - 8px);
+  background: var(--sp-bg);
+  border: 1px solid var(--sp-border);
+  border-radius: 8px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
+  padding: 4px;
+}
+.sp-bg-task-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px;
+  font-size: 12px;
+  color: var(--sp-text);
+}
+.sp-bg-task-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sp-bg-task-btn {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--sp-input-border);
+  background: var(--sp-input-bg);
+  color: var(--sp-text);
+  cursor: pointer;
+}
+.sp-bg-task-btn:hover:not(:disabled) { background: var(--sp-btn-hover); }
+.sp-bg-task-btn:disabled { opacity: 0.5; cursor: default; }
+.sp-bg-task-stop { border-color: var(--sp-danger); color: var(--sp-danger); }

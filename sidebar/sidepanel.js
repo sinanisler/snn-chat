@@ -190,10 +190,19 @@ class SNNSidePanel {
     // Switches run one at a time. See _onTabSwitched for why.
     this._tabSwitchChain = Promise.resolve();
 
-    // ── In-flight request cancellation ─────────────────────────
-    this._activeAbortController = null;
-    // Partial streamed text, kept so an aborted stream can still be saved
-    this._streamPartial = '';
+    // ── Per-session runtimes ───────────────────────────────────
+    // Everything that belongs to ONE running turn (agent loop, agent UI,
+    // abort controller, streamed partial text, live bubble, token usage)
+    // lives in a runtime keyed by session key, not on the panel. That is
+    // what lets a task keep running in tab A while tab B is on screen and
+    // starts its own task — see _runtimeFor / _makeRuntimeHost.
+    this._runtimes = new Map();
+    this._agentClassesReady = false;
+
+    // Per-tab panel mode: the tab this panel instance belongs to (from the
+    // ?tabId= the background put in its URL), or null in shared-panel mode.
+    const pinned = parseInt(new URLSearchParams(location.search).get('tabId') || '', 10);
+    this._pinnedTabId = Number.isFinite(pinned) && pinned > 0 ? pinned : null;
 
     // ── Storage failure tracking (surfaced, never swallowed) ───
     this._lastSaveError = null;
@@ -205,8 +214,7 @@ class SNNSidePanel {
     this._contextConsumedInSession = false;
 
     // ── Agent Loop Integration ─────────────────────────────────
-    this._agentLoop = null;
-    this._agentUI = null;
+    // _agentLoop / _agentUI are getters onto the ON-SCREEN session's runtime.
 
     // ── Last screenshot for vision follow-up questions ────────
     this._lastScreenshot = null;
@@ -310,8 +318,21 @@ class SNNSidePanel {
     }
 
     // ── Determine active tab for OUR window ──
+    // ── Per-tab panel mode (default, like Gemini in Chrome) ──
+    // The background opened this panel for ONE tab and passed its id in the
+    // URL. Such a panel belongs to that tab for its whole life: Chrome only
+    // shows it while that tab is active and keeps it running while hidden,
+    // so its chat and any running task survive switching tabs untouched.
+    if (this._pinnedTabId) {
+      this.currentTabId = this._pinnedTabId;
+      try {
+        const tab = await chrome.tabs.get(this._pinnedTabId);
+        this.currentDomain = tab?.url ? new URL(tab.url).hostname : '';
+      } catch (e) { /* tab gone or restricted URL */ }
+    }
+
     // The background stores per-window: snn_active_tab_{windowId}
-    if (this.windowId != null) {
+    if (!this.currentTabId && this.windowId != null) {
       const key = `snn_active_tab_${this.windowId}`;
       const data = await chrome.storage.session.get(key);
       const snn_active_tab = data[key];
@@ -434,7 +455,7 @@ class SNNSidePanel {
       }
     }
     // Request fresh extraction from current tab's content script
-    chrome.runtime.sendMessage({ action: 'requestPageContent' }).catch(() => {});
+    chrome.runtime.sendMessage({ action: 'requestPageContent', tabId: this._pinnedTabId || undefined }).catch(() => {});
   }
 
   setupContextWatcher() {
@@ -728,6 +749,15 @@ class SNNSidePanel {
       if (message.action === 'tabSwitched') {
         // Only respond to tab switches in OUR window (critical for multi-monitor)
         if (this.windowId != null && message.windowId !== this.windowId) return;
+        // A panel pinned to one tab ignores other tabs entirely. For its
+        // own tab (a navigation) it only refreshes the domain + page context.
+        if (this._pinnedTabId) {
+          if (message.tabId !== this._pinnedTabId) return;
+          this.currentDomain = message.domain || '';
+          this._updateTabIndicator();
+          chrome.runtime.sendMessage({ action: 'requestPageContent', tabId: this._pinnedTabId || undefined }).catch(() => {});
+          return;
+        }
         this._onTabSwitched(message.tabId, message.url, message.domain);
       }
       if (message.action === 'tabClosed') {
@@ -792,7 +822,7 @@ class SNNSidePanel {
 
       // Update domain indicator and request fresh page context
       this._updateLockVisuals();
-      chrome.runtime.sendMessage({ action: 'requestPageContent' }).catch(() => {});
+      chrome.runtime.sendMessage({ action: 'requestPageContent', tabId: this._pinnedTabId || undefined }).catch(() => {});
       this.refreshActiveContext();
 
       // ── Check for pending context-menu intents targeting this tab ──
@@ -808,7 +838,7 @@ class SNNSidePanel {
       // Update tab reference so subsequent actions target the new page
       this.currentTabId = tabId;
       this.currentDomain = domain || '';
-      chrome.runtime.sendMessage({ action: 'requestPageContent' }).catch(() => {});
+      chrome.runtime.sendMessage({ action: 'requestPageContent', tabId: this._pinnedTabId || undefined }).catch(() => {});
       return;
     }
 
@@ -827,7 +857,9 @@ class SNNSidePanel {
       await this.saveChatHistory();
     }
 
-    // ── Now safe to abort in-flight fetch and reset UI ──
+    // ── Reset the on-screen loading UI only. Nothing is aborted: any turn
+    // in flight for the outgoing session keeps running in its own runtime,
+    // and _syncRuntimeUI() below re-shows it if the NEW tab has one busy. ──
     this._resetLoadingState();
 
     // Switch to the new tab
@@ -854,7 +886,7 @@ class SNNSidePanel {
     this._updateTabIndicator();
 
     // Request fresh page content extraction from the new tab
-    chrome.runtime.sendMessage({ action: 'requestPageContent' }).catch(() => {});
+    chrome.runtime.sendMessage({ action: 'requestPageContent', tabId: this._pinnedTabId || undefined }).catch(() => {});
 
     // Load existing session for this tab (if any).
     // restoreChat() will correctly set _contextConsumedInSession
@@ -870,6 +902,10 @@ class SNNSidePanel {
     if (this.chatHistory.length === 0) {
       this._contextConsumedInSession = false;
     }
+
+    // ── Re-attach to this tab's own running turn, if it has one ──
+    // (Stop button, Escape, live bubble, live token totals.)
+    this._syncRuntimeUI({ reattach: true });
 
     // ── Check for pending context-menu intents targeting this tab ──
     this._checkContextMenuIntent();
@@ -924,16 +960,45 @@ class SNNSidePanel {
     const attachments = isRegenerate ? (regenerateOptions.attachments || []) : [...(this._pendingAttachments || [])];
     if ((!message && attachments.length === 0) || this.isLoading) return;
 
-    // A busy agent must not fall through to the plain-chat path unannounced —
-    // that path has no tools, so the model answers as if it had acted and the
-    // user is given no reason why. Checked HERE, before the input is consumed
-    // and the turn is pushed to history, so nothing is left orphaned.
-    // (isLoading normally covers this; the gap is the brief window where a
-    // cancelled run is still unwinding after _resetLoadingState.)
-    if (this._agentLoop?.isBusy) {
-      this.showToast('Agent is still working — press Escape to cancel it first', 'warning');
+    // One turn per SESSION, not per panel: the runtime for the on-screen
+    // session must be free, but other tabs' runtimes may be busy. Checked
+    // HERE, before the input is consumed and the turn is pushed to history,
+    // so nothing is left orphaned. (isLoading normally covers this; the gap
+    // is the brief window where a cancelled run is still unwinding.)
+    const rt = this._liveRuntime();
+    if (!rt) return;
+    if (rt.busy || rt.loop?.isBusy) {
+      this.showToast('This chat is still working — press Stop or Escape to cancel it first', 'warning');
       return;
     }
+    // Two agents must never drive the same browser tab at once (e.g. a task
+    // left running in another session of this tab, opened from History).
+    const sameTab = this._busyRuntimes().find(o => o !== rt && o.tabId && o.tabId === this.currentTabId);
+    if (sameTab && !this._chatLockEnabled) {
+      this.showToast('Another chat is still running a task on this tab — stop it first (see the header)', 'warning');
+      return;
+    }
+    const running = this._busyRuntimes().length;
+    if (running >= SNNSidePanel.MAX_CONCURRENT_RUNS) {
+      this.showToast(`${running} tasks are already running in other tabs — wait for one to finish or stop one`, 'warning');
+      return;
+    }
+
+    // Claim synchronously (no await above) so a double-send can't slip in.
+    rt.busy = true;
+    try {
+      await this._sendMessageInner(regenerateOptions, rt, isRegenerate, message, attachments);
+    } finally {
+      rt.busy = false;
+      rt.ref = null;
+      rt.abortController = null;
+      rt.streamPartial = '';
+      this._syncRuntimeUI();
+      this._pruneRuntimes();
+    }
+  }
+
+  async _sendMessageInner(regenerateOptions, rt, isRegenerate, message, attachments) {
 
     // ── Lock model choice for this session (first message wins) ──
     if (!this._modelLocked) {
@@ -971,13 +1036,24 @@ class SNNSidePanel {
     // has to land in the session that asked for it, so every write below
     // goes through this ref rather than through live state.
     const sendRef = isRegenerate ? regenerateOptions.sendRef : this.sessionRef();
-    this._streamPartial = '';
+    // Bind this turn to its runtime. Everything the turn writes from here on
+    // (history, live bubble, token usage, model) goes through rt / sendRef,
+    // never through whatever session happens to be on screen.
+    rt.ref = sendRef;
+    rt.streamPartial = '';
+    rt.sessionModel = this._sessionModel || null;
+    rt.domain = this.currentDomain || '';
+    rt.tabId = sendTabId;
+    rt.liveTokens = 0;
+    rt.liveCost = 0;
+    this._renderBgTasks();
 
-    D.log('sendMessage', { msgLen: message.length, msgPreview: message.substring(0, 80), contextType: contextSnapshot?.type, attachmentCount: attachments.length, tabId: sendTabId, chatLock: this._chatLockEnabled });
+    D.log('sendMessage', { msgLen: message.length, msgPreview: message.substring(0, 80), contextType: contextSnapshot?.type, attachmentCount: attachments.length, tabId: sendTabId, chatLock: this._chatLockEnabled, running: this._busyRuntimes().length });
 
-    // ── Create abort controller so we can cancel in-flight fetch on tab switch ──
-    this._activeAbortController = new AbortController();
-    const signal = this._activeAbortController.signal;
+    // ── Per-turn abort controller. Only Stop/Escape (or deleting the
+    // session) aborts it — a tab switch never does. ──
+    rt.abortController = new AbortController();
+    const signal = rt.abortController.signal;
 
     this.isLoading = true;
     this._setSendBtnToStop();
@@ -1036,10 +1112,10 @@ class SNNSidePanel {
     // the plain chat path because the agent loop doesn't handle them yet.
     const hasMultimodalAttachments = attachments.some(a => a.type === 'image' || a.type === 'audio' || a.type === 'video');
 
-    if (this._agentLoop && !this._agentLoop.isBusy && !hasMultimodalAttachments) {
+    if (rt.loop && !rt.loop.isBusy && !hasMultimodalAttachments) {
       try {
-        this._discardAgentLive();
-        const agentResult = await this._agentLoop.run(message || displayMessage, contextSnapshot, this.currentTabId, sendRef);
+        this._discardAgentLive(rt);
+        const agentResult = await rt.loop.run(message || displayMessage, contextSnapshot, sendTabId, sendRef);
 
         // ── Cancelled: stop here. Do NOT fall through. ───────────
         // Falling through to the plain-chat path fired a brand-new LLM
@@ -1051,12 +1127,12 @@ class SNNSidePanel {
           D.log('agent run cancelled — not falling through to plain chat', { reason: agentResult.reason });
           // Keep whatever answer text had already streamed in, as the
           // plain-chat path does — the user saw it and it was paid for.
-          const partial = (this._streamPartial || '').trim();
-          this._streamPartial = '';
+          const partial = (rt.streamPartial || '').trim();
+          rt.streamPartial = '';
           let partialReasoning = null;
           if (partial) {
-            const live = this._agentLive;
-            this._agentLive = null;
+            const live = rt.agentLive;
+            rt.agentLive = null;
             if (live?.frame) cancelAnimationFrame(live.frame);
             if (live?.div.isConnected) {
               this._collapseLiveReasoning(live);
@@ -1064,7 +1140,7 @@ class SNNSidePanel {
             }
             if (live?.reasoning) partialReasoning = live.reasoning;
           } else {
-            this._discardAgentLive();
+            this._discardAgentLive(rt);
           }
           sendRef.messages.push({
             role: 'assistant',
@@ -1078,7 +1154,7 @@ class SNNSidePanel {
             ...(partialReasoning && { reasoning: partialReasoning })
           });
           await this.saveChatHistory(sendRef);
-          this._resetLoadingState();
+          this._endTurn(sendRef);
           return;
         }
 
@@ -1091,10 +1167,12 @@ class SNNSidePanel {
         // error card followed by a perfectly good answer, which is worse.
         if (agentResult?.type === 'failed') {
           D.log('agent run failed — not falling through to plain chat', { code: agentResult.error?.code });
-          this._streamPartial = '';
-          this._discardAgentLive();
-          this.removeLoadingMsg();
-          this._finishSendMessage();
+          rt.streamPartial = '';
+          this._discardAgentLive(rt);
+          if (!this._isStaleTurn(sendRef)) {
+            this.removeLoadingMsg();
+            this._finishSendMessage();
+          }
           return;
         }
 
@@ -1107,25 +1185,26 @@ class SNNSidePanel {
         if (agentResult && agentResult.type === 'action') {
           // ── Render LLM's synthesized response if present ──
           if (agentResult.llmResponse) {
-            if (!stale) this._finalizeAgentLive(agentResult.llmResponse);
+            if (!stale) this._finalizeAgentLive(agentResult.llmResponse, rt);
             sendRef.messages.push(
-              { role: 'assistant', content: agentResult.llmResponse, tokenUsage: this.lastTokenUsage, ...(agentResult.reasoning && { reasoning: agentResult.reasoning }) }
+              { role: 'assistant', content: agentResult.llmResponse, tokenUsage: rt.lastTokenUsage, ...(agentResult.reasoning && { reasoning: agentResult.reasoning }) }
             );
             await this.saveChatHistory(sendRef);
           }
-          if (stale) { this._resetLoadingState(); return; }
+          // Stale: the screen belongs to another session — leave its UI alone.
+          if (stale) return;
           this._finishSendMessage();
           return;
         }
 
         // ── Agent returned { type:'chat', content } — render it ──
         if (agentResult && agentResult.type === 'chat' && agentResult.content) {
-          if (!stale) this._finalizeAgentLive(agentResult.content);
+          if (!stale) this._finalizeAgentLive(agentResult.content, rt);
           sendRef.messages.push(
-            { role: 'assistant', content: agentResult.content, tokenUsage: this.lastTokenUsage, ...(agentResult.reasoning && { reasoning: agentResult.reasoning }) }
+            { role: 'assistant', content: agentResult.content, tokenUsage: rt.lastTokenUsage, ...(agentResult.reasoning && { reasoning: agentResult.reasoning }) }
           );
           await this.saveChatHistory(sendRef);
-          if (stale) { this._resetLoadingState(); return; }
+          if (stale) return;
           this._finishSendMessage();
           return;
         }
@@ -1139,12 +1218,14 @@ class SNNSidePanel {
         // silent second request the user never asked for and still pays for.
         D.error('Agent loop threw outside its own error handling', { error: agentErr?.message });
         if (agentErr?.name === 'AbortError') {
-          this._resetLoadingState();
+          this._endTurn(sendRef);
           return;
         }
-        if (!this._isStaleTurn(sendRef)) this.showErrorCard(agentErr);
-        this.removeLoadingMsg();
-        this._finishSendMessage();
+        if (!this._isStaleTurn(sendRef)) {
+          this.showErrorCard(agentErr);
+          this.removeLoadingMsg();
+          this._finishSendMessage();
+        }
         return;
       }
     }
@@ -1201,18 +1282,18 @@ class SNNSidePanel {
       );
       await this.saveChatHistory(sendRef);
 
-      if (stale) { this._resetLoadingState(); return; }
+      if (stale) return;
     } catch (error) {
       const stale = this._isStaleTurn(sendRef);
-      // An abort is intentional (tab switch / stop button), but whatever
-      // streamed before it is real text the user already saw. Keep it,
-      // flagged as partial, instead of dropping it on the floor.
+      // An abort is intentional (Stop button / Escape / session deleted),
+      // but whatever streamed before it is real text the user already saw.
+      // Keep it, flagged as partial, instead of dropping it on the floor.
       if (error.name === 'AbortError') {
         await this._persistPartialReply(sendRef);
-        this._resetLoadingState();
+        this._endTurn(sendRef);
         return;
       }
-      if (stale) { this._resetLoadingState(); return; }
+      if (stale) return;
       this.removeLoadingMsg();
       // Same card the agent path uses — a chat failure should never look
       // like an assistant reply (it used to render as a plain 'ai' bubble
@@ -1569,7 +1650,8 @@ class SNNSidePanel {
             fullResponse += content;
             // Mirrored so an abort (which throws out of reader.read() and
             // loses fullResponse) can still persist what already arrived.
-            this._streamPartial = fullResponse;
+            const streamRt = sendRef ? this._runtimes.get(sendRef.key) : null;
+            if (streamRt) streamRt.streamPartial = fullResponse;
             contentDiv.innerHTML = this.parseMarkdown(fullResponse) + '<span class="sp-cursor">|</span>';
             this.smartScrollToBottom();
           }
@@ -1693,9 +1775,14 @@ class SNNSidePanel {
   // if it ends in a final answer, _finalizeAgentLive turns it into the
   // normal answer bubble.
 
-  _agentLiveEl() {
-    if (!this._agentUI?._isLive()) return null;
-    let live = this._agentLive;
+  // All of these take the runtime (rt) of the turn that is streaming. The
+  // text/reasoning are kept on rt even while that session is OFF screen, so
+  // switching back to the tab can redraw the bubble at once (see
+  // _syncRuntimeUI({ reattach })) instead of waiting for the next delta.
+
+  _agentLiveEl(rt) {
+    if (!rt || !this._isRuntimeLive(rt)) return null;
+    let live = rt.agentLive;
     if (live && !live.div.isConnected) live = null; // session re-rendered under us
     if (!live) {
       this.els.welcomeScreen.style.display = 'none';
@@ -1710,14 +1797,14 @@ class SNNSidePanel {
       contentDiv.className = 'sp-msg-content';
       div.append(reasoningEl, contentDiv);
       this.els.chatMessages.appendChild(div);
-      live = this._agentLive = { div, reasoningEl, contentDiv, text: '', reasoning: '', frame: 0 };
+      live = rt.agentLive = { div, reasoningEl, contentDiv, text: rt.liveText || '', reasoning: rt.liveReasoning || '', frame: 0 };
     }
     return live;
   }
 
   /** Repaint the live bubble at most once per frame — deltas arrive far faster. */
-  _paintAgentLive() {
-    const live = this._agentLive;
+  _paintAgentLive(rt) {
+    const live = rt?.agentLive;
     if (!live || live.frame) return;
     live.frame = requestAnimationFrame(() => {
       live.frame = 0;
@@ -1734,33 +1821,38 @@ class SNNSidePanel {
     });
   }
 
-  _onAgentStreamText(text) {
-    this._streamPartial = text;
+  _onAgentStreamText(text, rt) {
+    rt.streamPartial = text;
+    rt.liveText = text;
     // Whitespace-only text often precedes a tool call — not worth a bubble.
-    if (!this._agentLive && !text.trim()) return;
-    const live = this._agentLiveEl();
+    if (!rt.agentLive && !text.trim()) return;
+    const live = this._agentLiveEl(rt);
     if (!live) return;
     live.text = text;
-    this._paintAgentLive();
+    this._paintAgentLive(rt);
   }
 
-  _onAgentStreamReasoning(reasoning) {
-    const live = this._agentLiveEl();
+  _onAgentStreamReasoning(reasoning, rt) {
+    rt.liveReasoning = reasoning;
+    const live = this._agentLiveEl(rt);
     if (!live) return;
     live.reasoning = reasoning;
-    this._paintAgentLive();
+    this._paintAgentLive(rt);
   }
 
-  _onAgentStreamEnd({ hasToolCalls }) {
+  _onAgentStreamEnd({ hasToolCalls }, rt) {
     if (hasToolCalls) {
-      this._streamPartial = '';
-      this._discardAgentLive();
+      rt.streamPartial = '';
+      this._discardAgentLive(rt);
     }
   }
 
-  _discardAgentLive() {
-    const live = this._agentLive;
-    this._agentLive = null;
+  _discardAgentLive(rt) {
+    if (!rt) return;
+    rt.liveText = '';
+    rt.liveReasoning = '';
+    const live = rt.agentLive;
+    rt.agentLive = null;
     if (!live) return;
     if (live.frame) cancelAnimationFrame(live.frame);
     live.div.remove();
@@ -1786,10 +1878,15 @@ class SNNSidePanel {
   }
 
   /** Turn the live bubble into the finished answer. */
-  _finalizeAgentLive(content) {
-    this._streamPartial = '';
-    const live = this._agentLive;
-    this._agentLive = null;
+  _finalizeAgentLive(content, rt) {
+    rt.streamPartial = '';
+    rt.liveText = '';
+    rt.liveReasoning = '';
+    // The token line under the answer reads the panel's lastTokenUsage; the
+    // run kept its own (other tabs may have been running at the same time).
+    this.lastTokenUsage = rt.lastTokenUsage;
+    const live = rt.agentLive;
+    rt.agentLive = null;
     if (!live || !live.div.isConnected) {
       if (live?.frame) cancelAnimationFrame(live.frame);
       this.renderFinalMessage(content);
@@ -3769,6 +3866,7 @@ class SNNSidePanel {
         <div class="sp-section">
           <h4>Features</h4>
           ${this.toggleHtml('s-enable-streaming', 'Streaming Responses', 'See AI responses in real-time', s.enableStreaming !== false)}
+          ${this.toggleHtml('s-panel-per-tab', 'Separate Chat Per Tab', 'Like Gemini in Chrome: the icon opens a panel for that tab only, and each tab keeps its own chat and tasks. Off: one panel for the whole window that follows the active tab. Applies to panels opened after the change.', s.panelPerTab !== false)}
           ${this.toggleHtml('s-debug-logging', 'Debug Logging', 'Show detailed [SNN:*] console logs for troubleshooting', s.debugLogging === true)}
         </div>
         <div class="sp-section">
@@ -4683,6 +4781,7 @@ class SNNSidePanel {
       theme: getVal('s-theme'),
       fontSize: parseInt(getVal('s-font-size')) || 16,
       enableStreaming: getChecked('s-enable-streaming'),
+      panelPerTab: getChecked('s-panel-per-tab') !== false,
       debugLogging: getChecked('s-debug-logging'),
       ttsLanguage: getVal('s-tts-lang') || 'auto',
       ttsEnabled: getChecked('s-tts-enabled') === true,
@@ -4700,6 +4799,15 @@ class SNNSidePanel {
     }
 
     await chrome.storage.local.set({ settings });
+    // The background service worker decides how the icon opens the panel
+    // and watches this key (see applyPanelMode in background.js).
+    const prevPerTab = (await chrome.storage.sync.get('snn_panel_per_tab')).snn_panel_per_tab !== false;
+    await chrome.storage.sync.set({ snn_panel_per_tab: settings.panelPerTab });
+    if (prevPerTab !== settings.panelPerTab) {
+      this.showToast(settings.panelPerTab
+        ? 'Separate chat per tab: on. Click the icon on a tab to open its own panel.'
+        : 'One shared panel: on. Close and reopen the panel to apply.');
+    }
     await this.applySettings();
     await this.renderQuickActions();
     this.closeSettings();
@@ -4863,9 +4971,9 @@ class SNNSidePanel {
   }
 
   async switchSession(key, domain) {
-    // Stop any turn still in flight for the session we're leaving BEFORE
-    // saving it — see _cancelBusyAgent.
-    await this._cancelBusyAgent('switch-session');
+    // A turn in flight for the session we're leaving is NOT stopped: it
+    // keeps writing to its own session through its runtime, exactly as it
+    // does across a tab switch. Switching back re-attaches to it.
     await this.saveChatHistory();
     this._resetLoadingState();
 
@@ -4886,6 +4994,7 @@ class SNNSidePanel {
         await this._saveChatLockState();
         this._updateLockVisuals();
         this.restoreChat();
+        this._syncRuntimeUI({ reattach: true });
         this.closeHistory();
         this.showToast('<i class="fas fa-lock"></i> Global session loaded');
         return;
@@ -4920,7 +5029,8 @@ class SNNSidePanel {
       // unchecked adopt pointed currentTabId at a dead tab — or at a live
       // tab showing something else entirely, which is where page-context
       // requests and agent actions would then be sent.
-      if (session.tabId && session.tabId !== this.currentTabId) {
+      // A panel pinned to one tab (per-tab panel mode) never re-targets.
+      if (!this._pinnedTabId && session.tabId && session.tabId !== this.currentTabId) {
         try {
           const tab = await chrome.tabs.get(session.tabId);
           const host = tab?.url ? new URL(tab.url).hostname : '';
@@ -4939,6 +5049,7 @@ class SNNSidePanel {
       // session that was live before the user picked this one.
       await this._saveActiveSessionPtr();
       this.restoreChat();
+      this._syncRuntimeUI({ reattach: true });
       this.closeHistory();
       this.renderModelQuickSwitch();
       this.showToast(wasLocked
@@ -4949,14 +5060,14 @@ class SNNSidePanel {
 
   async deleteSession(key) {
     if (!confirm('Delete this chat session?')) return;
-    // Deleting the LIVE session out from under a turn still in flight let
-    // that turn's eventual save resurrect the record it just wrote to —
-    // stop it first. A different (non-live) session being deleted has
-    // nothing generating for it, so there's nothing to cancel.
+    // Deleting a session out from under a turn still in flight let that
+    // turn's eventual save resurrect the record it just wrote to — stop it
+    // first. With per-session runtimes a NON-live session can be busy too
+    // (a task left running in another tab), so check by key, not liveness.
     // _liveKey(), not the historyKey getter — the two can name different
     // sessions, and the one that decides where writes land is _liveKey().
     const isLiveSession = this._liveKey() === key;
-    if (isLiveSession) await this._cancelBusyAgent('delete-session');
+    await this._cancelBusyAgent('delete-session', { key });
     await chrome.storage.local.remove([key]);
     if (isLiveSession) {
       this._resetLoadingState();
@@ -5000,7 +5111,7 @@ class SNNSidePanel {
 
   async clearAllHistory() {
     if (!confirm('Delete ALL chat history? This cannot be undone.')) return;
-    await this._cancelBusyAgent('clear-all-history');
+    await this._cancelBusyAgent('clear-all-history', { all: true });
     const all = await chrome.storage.local.get(null);
     const keys = Object.keys(all).filter(k => k.startsWith('snn_chat_history_'));
     await chrome.storage.local.remove(keys);
@@ -5320,6 +5431,8 @@ class SNNSidePanel {
    * has fewer messages or an older timestamp than another session.
    */
   static ACTIVE_SESSION_PTR = 'snn_active_session';
+  // Turns that may run at the same time across all sessions/tabs (API cost cap).
+  static MAX_CONCURRENT_RUNS = 3;
 
   /**
    * Identifies the current browser run. Lives in storage.session, so it is
@@ -5494,7 +5607,8 @@ class SNNSidePanel {
       key: this._chatLockEnabled ? this._chatLockKey : this.historyKey,
       messages: this.chatHistory,
       domain: this.currentDomain,
-      tabId: this._chatLockEnabled ? null : this.currentTabId
+      tabId: this._chatLockEnabled ? null : this.currentTabId,
+      sessionModel: this._sessionModel || null
     };
   }
 
@@ -5525,7 +5639,7 @@ class SNNSidePanel {
    *        explicitly because callers set _historyKey after this runs.
    */
   _setChatHistory(messages, key) {
-    const runRef = this._agentLoop?._runRef;
+    const runRef = this._runtimes.get(key)?.ref;
     if (runRef && runRef.key === key && Array.isArray(runRef.messages)) {
       this.chatHistory = runRef.messages;
       return;
@@ -5563,7 +5677,12 @@ class SNNSidePanel {
           tabId: ref ? ref.tabId : (this._chatLockEnabled ? null : this.currentTabId),
           lastUpdated: Date.now(),
           messages,
-          sessionModel: this._sessionModel || null,
+          // The on-screen session's model only belongs in the on-screen
+          // session's record. A background turn saving its own session must
+          // keep that session's model, not stamp the visible tab's onto it.
+          sessionModel: isLive
+            ? (this._sessionModel || null)
+            : (this._runtimes.get(key)?.sessionModel ?? ref?.sessionModel ?? null),
           // Which browser run the tabId above was valid in — see
           // _browserRunId and the fallback scan in loadMostRecentSession.
           browserRun,
@@ -5601,12 +5720,11 @@ class SNNSidePanel {
   }
 
   async newSession() {
-    // Stop any turn still in flight for the session we're leaving. Without
-    // this, an agent run started here keeps acting (clicking, navigating)
-    // after the user has moved to a blank chat, and its eventual reply used
-    // to render into whatever session was on screen when it resolved.
+    // New Chat means "start over here": stop the turn of the session we're
+    // leaving. Otherwise it keeps acting (clicking, navigating) on this same
+    // tab while the user starts something new on it.
     // See _isStaleTurn / _cancelBusyAgent.
-    await this._cancelBusyAgent('new-session');
+    await this._cancelBusyAgent('new-session', { key: this._liveKey() });
 
     // Session Lock: just clear chat, keep same locked session
     if (this._chatLockEnabled) {
@@ -5686,23 +5804,323 @@ class SNNSidePanel {
   }
 
   /**
-   * Stop a busy agent loop before an action swaps out the session under it
-   * (New Chat, switching sessions, deleting the live one, toggling Session
-   * Lock). Without this the agent keeps clicking/navigating/calling the
-   * LLM against a session the user has already left — see _isStaleTurn.
-   * Mirrors the cancellation _doTabSwitch already does for tab switches.
+   * Stop the turn(s) whose session is about to be destroyed. Only actions
+   * that DELETE a session cancel now (deleting it, clearing all history):
+   * a tab switch, New Chat, switching sessions and toggling Session Lock
+   * just move the screen elsewhere, and the turn keeps writing to its own
+   * session through its runtime — the same way it survives a tab switch.
    *
-   * Callers must save the outgoing session and only THEN call
-   * _resetLoadingState() (same order as _doTabSwitch): resetLoadingState
-   * aborts the plain-chat fetch, whose own catch handler persists the
-   * partial reply via the SAME key — if that abort fires before the manual
-   * save, the two writes race and the partial can lose.
+   * @param {string} reason
+   * @param {{key?: string, all?: boolean}} which — one session's runtime,
+   *        or every runtime.
    */
-  async _cancelBusyAgent(reason) {
-    if (this._agentLoop && this._agentLoop.isBusy) {
-      this._agentLoop.cancel(reason);
-      // Brief pause to let cancellation propagate
-      await new Promise(r => setTimeout(r, 100));
+  async _cancelBusyAgent(reason, which = {}) {
+    const targets = which.all
+      ? this._busyRuntimes()
+      : [this._runtimes.get(which.key)].filter(rt => rt && rt.busy);
+    if (!targets.length) return;
+    for (const rt of targets) this._cancelRuntime(rt, reason);
+    // Brief pause to let cancellation propagate
+    await new Promise(r => setTimeout(r, 100));
+  }
+
+  /** Cancel one runtime's turn: the agent loop and/or the plain-chat fetch. */
+  _cancelRuntime(rt, reason = 'user') {
+    if (!rt) return;
+    if (rt.abortController) {
+      rt.abortController.abort();
+      rt.abortController = null;
+    }
+    if (rt.loop && rt.loop.isBusy) rt.loop.cancel(reason);
+  }
+
+  // ═══════════════════════════════════════════════════════════════
+  // PER-SESSION RUNTIMES
+  // One runtime per session key. A runtime owns everything that belongs
+  // to a running turn, so several tabs can each run their own task and
+  // the side panel just shows whichever session's runtime is on screen.
+  // ═══════════════════════════════════════════════════════════════
+
+  get _agentLoop() { return this._liveRuntime()?.loop || null; }
+  get _agentUI() { return this._liveRuntime()?.ui || null; }
+
+  /** The runtime of the session on screen (created on demand). */
+  _liveRuntime() {
+    return this._runtimeFor(this._liveKey());
+  }
+
+  _runtimeFor(key, create = true) {
+    if (!key) return null;
+    let rt = this._runtimes.get(key);
+    if (!rt && create) {
+      rt = this._createRuntime(key);
+      this._runtimes.set(key, rt);
+    }
+    return rt || null;
+  }
+
+  _busyRuntimes() {
+    return [...this._runtimes.values()].filter(rt => rt.busy);
+  }
+
+  _isRuntimeLive(rt) {
+    return !!rt && rt.key === this._liveKey();
+  }
+
+  /** Drop idle runtimes of sessions that are not on screen. */
+  _pruneRuntimes() {
+    const live = this._liveKey();
+    for (const [key, rt] of this._runtimes) {
+      if (key !== live && !rt.busy && !rt.loop?.isBusy) this._runtimes.delete(key);
+    }
+  }
+
+  _createRuntime(key) {
+    const rt = {
+      key,
+      loop: null,
+      ui: null,
+      ref: null,               // sessionRef() of the turn in flight
+      busy: false,             // a turn (agent or plain chat) is in flight
+      abortController: null,   // plain-chat fetch of the turn in flight
+      streamPartial: '',       // answer text received so far (saved on abort)
+      liveText: '',            // live bubble text, kept while off screen
+      liveReasoning: '',
+      agentLive: null,         // live bubble DOM, only while on screen
+      lastTokenUsage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cached_tokens: 0, cache_write_tokens: 0 },
+      liveTokens: 0,           // tokens/cost this turn has used so far
+      liveCost: 0,
+      sessionModel: null,      // model override of the session that started the turn
+      lastScreenshot: null,
+      domain: '',
+      tabId: null,
+    };
+    rt.host = this._makeRuntimeHost(rt);
+    if (this._agentClassesReady) {
+      rt.loop = new SNNAgentLoop(rt.host);
+      rt.ui = new SNNAgentUI(rt.host);
+      this._wireAgentCallbacks(rt);
+    }
+    return rt;
+  }
+
+  /**
+   * The object a runtime's SNNAgentLoop / SNNAgentUI see as `sp`.
+   *
+   * It is the panel itself, except for the fields that belong to ONE turn:
+   * those resolve to the runtime, so a loop running for tab A never reads
+   * or writes the state of tab B that happens to be on screen. Methods are
+   * bound to the real panel.
+   */
+  _makeRuntimeHost(rt) {
+    const sp = this;
+    const fields = {
+      _agentLoop: { get: () => rt.loop },
+      _agentUI: { get: () => rt.ui },
+      chatHistory: { get: () => (rt.ref ? rt.ref.messages : sp.chatHistory) },
+      _sessionModel: { get: () => (rt.ref ? rt.sessionModel : sp._sessionModel) },
+      lastTokenUsage: { get: () => rt.lastTokenUsage, set: (v) => { rt.lastTokenUsage = v; } },
+      _lastScreenshot: {
+        get: () => rt.lastScreenshot,
+        set: (v) => {
+          rt.lastScreenshot = v;
+          if (sp._isRuntimeLive(rt)) sp._lastScreenshot = v; // vision follow-ups on screen
+        }
+      },
+      sessionRef: { get: () => () => rt.ref || sp.sessionRef() },
+      _recordLiveUsage: { get: () => (usage) => sp._recordRuntimeUsage(rt, usage) },
+      _resetLiveUsage: {
+        get: () => () => {
+          rt.liveTokens = 0;
+          rt.liveCost = 0;
+          if (sp._isRuntimeLive(rt)) sp._resetLiveUsage();
+        }
+      },
+    };
+    const has = Object.prototype.hasOwnProperty;
+    return new Proxy(sp, {
+      get(target, prop) {
+        if (has.call(fields, prop)) return fields[prop].get();
+        const v = target[prop];
+        return typeof v === 'function' ? v.bind(target) : v;
+      },
+      set(target, prop, value) {
+        if (has.call(fields, prop)) {
+          if (fields[prop].set) fields[prop].set(value);
+          return true;
+        }
+        target[prop] = value;
+        return true;
+      },
+    });
+  }
+
+  /**
+   * A turn's token usage goes to ITS session. The visible counter only moves
+   * when that session is the one on screen; otherwise the usage is kept on
+   * the runtime and folded in if the user switches back mid-turn.
+   */
+  _recordRuntimeUsage(rt, usage) {
+    if (!usage) return;
+    const prompt = usage.prompt_tokens || 0;
+    const completion = usage.completion_tokens || 0;
+    const total = prompt + completion;
+    if (total <= 0) return;
+    const cost = this._calcMessageCost({ prompt_tokens: prompt, completion_tokens: completion, cost: this._reportedCost(usage) });
+    rt.liveTokens += total;
+    if (cost !== null) rt.liveCost += cost;
+    if (this._isRuntimeLive(rt)) this._recordLiveUsage(usage);
+  }
+
+  /**
+   * End a turn's on-screen state — only if its session is on screen. A turn
+   * finishing in the background must not reset another tab's UI.
+   */
+  _endTurn(sendRef) {
+    if (!this._isStaleTurn(sendRef)) this._resetLoadingState();
+  }
+
+  /**
+   * Make the screen match the on-screen session's runtime: Stop button +
+   * Escape when its turn is running, Send otherwise. With reattach (after
+   * a tab/session switch) it also folds the running turn's tokens into the
+   * restored totals and redraws its live answer bubble.
+   */
+  _syncRuntimeUI({ reattach = false } = {}) {
+    const rt = this._runtimes.get(this._liveKey());
+    const busy = !!(rt && (rt.busy || rt.loop?.isBusy));
+    this.isLoading = busy;
+    if (busy) this._setSendBtnToStop();
+    else this._setSendBtnToSend();
+
+    if (busy && reattach) {
+      // restoreChat() rebuilt the totals from saved messages, and the turn's
+      // answer is not saved yet: add what it has used so far, and mark it as
+      // already counted so the final token line doesn't add it twice.
+      if (rt.liveTokens > 0) {
+        this.totalTokensUsed += rt.liveTokens;
+        this.totalCost += rt.liveCost;
+        this._liveCountedTokens = rt.liveTokens;
+        this._liveCountedCost = rt.liveCost;
+        this.updateTokenCounter();
+      }
+      if (rt.liveText?.trim() || rt.liveReasoning) {
+        const live = this._agentLiveEl(rt);
+        if (live) {
+          live.text = rt.liveText || '';
+          live.reasoning = rt.liveReasoning || '';
+          // Paint now, not on the next frame: the user just switched here
+          // and should see the answer so far immediately.
+          if (live.reasoning) {
+            live.reasoningEl.hidden = false;
+            live.reasoningEl.querySelector('.snn-reasoning-content').textContent = live.reasoning;
+          }
+          if (live.text) live.contentDiv.innerHTML = this.parseMarkdown(live.text) + '<span class="sp-cursor">|</span>';
+          this.smartScrollToBottom();
+        }
+      }
+    }
+    this._pruneRuntimes();
+    this._renderBgTasks();
+  }
+
+  /**
+   * Header chip: tasks running in OTHER sessions. Click it to list them,
+   * with a button to jump to each one's tab and a button to stop it.
+   */
+  _renderBgTasks() {
+    const live = this._liveKey();
+    const others = this._busyRuntimes().filter(rt => rt.key !== live);
+    let chip = document.getElementById('sp-bg-tasks');
+    if (!others.length) {
+      if (chip) chip.remove();
+      this._closeBgTasksMenu();
+      return;
+    }
+    if (!chip) {
+      chip = document.createElement('button');
+      chip.id = 'sp-bg-tasks';
+      chip.type = 'button';
+      chip.className = 'sp-bg-tasks';
+      chip.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (document.getElementById('sp-bg-tasks-menu')) this._closeBgTasksMenu();
+        else this._openBgTasksMenu();
+      });
+      const anchor = this.els.tabDomain;
+      if (anchor && anchor.parentNode) anchor.parentNode.insertBefore(chip, anchor.nextSibling);
+      else document.body.appendChild(chip);
+    }
+    const label = others.length === 1
+      ? `Working on ${others[0].domain || 'another tab'}`
+      : `${others.length} tasks running`;
+    chip.innerHTML = `<i class="fas fa-circle-notch fa-spin"></i> ${this.escapeHtml(label)}`;
+    chip.title = 'Tasks running in other tabs: click to view, switch to, or stop them';
+    if (document.getElementById('sp-bg-tasks-menu')) this._openBgTasksMenu(); // refresh contents
+  }
+
+  _openBgTasksMenu() {
+    this._closeBgTasksMenu();
+    const live = this._liveKey();
+    const others = this._busyRuntimes().filter(rt => rt.key !== live);
+    if (!others.length) return;
+    const menu = document.createElement('div');
+    menu.id = 'sp-bg-tasks-menu';
+    menu.className = 'sp-bg-tasks-menu';
+    for (const rt of others) {
+      const row = document.createElement('div');
+      row.className = 'sp-bg-task-row';
+      const name = document.createElement('span');
+      name.className = 'sp-bg-task-name';
+      name.textContent = rt.domain || 'Another tab';
+      const go = document.createElement('button');
+      go.type = 'button';
+      go.className = 'sp-bg-task-btn';
+      go.textContent = 'Go';
+      go.title = 'Switch to this tab';
+      go.disabled = !rt.tabId;
+      go.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        this._closeBgTasksMenu();
+        try {
+          const tab = await chrome.tabs.update(rt.tabId, { active: true });
+          if (tab?.windowId) await chrome.windows.update(tab.windowId, { focused: true });
+        } catch (_) {
+          this.showToast('That tab is no longer open', 'warning');
+        }
+      });
+      const stop = document.createElement('button');
+      stop.type = 'button';
+      stop.className = 'sp-bg-task-btn sp-bg-task-stop';
+      stop.textContent = 'Stop';
+      stop.title = 'Stop this task';
+      stop.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this._cancelRuntime(rt, 'user');
+        this.showToast(`Stopped task on ${this.escapeHtml(rt.domain || 'other tab')}`);
+        this._closeBgTasksMenu();
+      });
+      row.append(name, go, stop);
+      menu.appendChild(row);
+    }
+    const chip = document.getElementById('sp-bg-tasks');
+    (chip?.parentNode || document.body).appendChild(menu);
+    if (chip) {
+      const r = chip.getBoundingClientRect();
+      menu.style.top = `${r.bottom + 4}px`;
+      menu.style.left = `${Math.max(4, r.left)}px`;
+    }
+    this._bgMenuOutside = (ev) => {
+      if (!menu.contains(ev.target)) this._closeBgTasksMenu();
+    };
+    setTimeout(() => document.addEventListener('click', this._bgMenuOutside), 0);
+  }
+
+  _closeBgTasksMenu() {
+    document.getElementById('sp-bg-tasks-menu')?.remove();
+    if (this._bgMenuOutside) {
+      document.removeEventListener('click', this._bgMenuOutside);
+      this._bgMenuOutside = null;
     }
   }
 
@@ -5712,8 +6130,9 @@ class SNNSidePanel {
    * no answer, even though the partial reply was already on screen.
    */
   async _persistPartialReply(sendRef) {
-    const partial = (this._streamPartial || '').trim();
-    this._streamPartial = '';
+    const rt = this._runtimes.get(sendRef.key);
+    const partial = ((rt && rt.streamPartial) || '').trim();
+    if (rt) rt.streamPartial = '';
     if (!partial) return;
     sendRef.messages.push({
       role: 'assistant',
@@ -5725,19 +6144,14 @@ class SNNSidePanel {
   }
 
   /**
-   * Reset the loading/UI state. Call this whenever an in-flight
-   * sendMessage is abandoned (tab switch, cancellation, etc.) to
-   * unstick the send button and input.
+   * Reset the on-screen loading/UI state (send button, loading bubble).
+   * UI only: it never aborts anything. Stopping a turn is _cancelRuntime's
+   * job; a turn whose session leaves the screen keeps running in its runtime.
    */
   _resetLoadingState() {
     this.isLoading = false;
     this._setSendBtnToSend();
     this.removeLoadingMsg();
-    // Abort any in-flight fetch so tokens aren't wasted
-    if (this._activeAbortController) {
-      this._activeAbortController.abort();
-      this._activeAbortController = null;
-    }
     // Flush any context-menu intent that arrived while we were busy
     this._checkContextMenuIntent();
   }
@@ -5776,7 +6190,9 @@ class SNNSidePanel {
    * UNLOCKING: saves locked session, switches back to per-tab mode.
    */
   async _toggleChatLock() {
-    await this._cancelBusyAgent('toggle-session-lock');
+    // No cancel: a turn in flight keeps its own sessionRef (key + array), so
+    // flipping which key is on screen can't redirect its writes. It carries
+    // on in the background and _syncRuntimeUI() below re-attaches if needed.
     const wasLocked = this._chatLockEnabled;
 
     if (!wasLocked) {
@@ -5843,6 +6259,7 @@ class SNNSidePanel {
       this.showToast('<i class="fas fa-lock-open"></i> Session Unlocked — per-tab sessions restored');
     }
 
+    this._syncRuntimeUI({ reattach: true });
     await this._saveChatLockState();
   }
 
@@ -5876,7 +6293,6 @@ class SNNSidePanel {
     this.isLoading = false;
     this._setSendBtnToSend();
     this.els.userInput.focus();
-    this._activeAbortController = null;
 
     // Flush any context-menu intent that arrived while we were loading
     this._checkContextMenuIntent();
@@ -5910,16 +6326,10 @@ class SNNSidePanel {
   _stopGeneration() {
     D.log('STOP generation requested by user');
 
-    // 1. Abort plain-chat fetch (streamResponse / callAPI)
-    if (this._activeAbortController) {
-      this._activeAbortController.abort();
-      this._activeAbortController = null;
-    }
-
-    // 2. Cancel agent loop if running
-    if (this._agentLoop && this._agentLoop.isBusy) {
-      this._agentLoop.cancel('user');
-    }
+    // 1+2. Abort the ON-SCREEN session's turn only (plain-chat fetch and/or
+    // agent loop). Turns running for other tabs are stopped from the
+    // header's "tasks running" menu instead.
+    this._cancelRuntime(this._runtimes.get(this._liveKey()), 'user');
 
     // 3. Reset UI state
     this.isLoading = false;
@@ -6550,16 +6960,24 @@ class SNNSidePanel {
     }
 
     D.log('Agent loop INIT');
-    this._agentLoop = new SNNAgentLoop(this);
-    this._agentUI = new SNNAgentUI(this);
+    this._agentClassesReady = true;
+    // Runtimes created before the classes were ready have no loop/UI.
+    // They are idle at this point, so they can just be rebuilt on demand.
+    for (const [key, rt] of this._runtimes) {
+      if (!rt.loop && !rt.busy) this._runtimes.delete(key);
+    }
+    this._initErrorHandlers();
+  }
 
+  /** Hook one runtime's agent loop up to its own agent UI and live bubble. */
+  _wireAgentCallbacks(rt) {
     // ── State change callback ──────────────────────────────────
-    this._agentLoop.onStateChange = (newState, prevState, detail) => {
+    rt.loop.onStateChange = (newState, prevState, detail) => {
       // ── Tab-switch cancellations: skip the visual flash ──────
       if (newState === 'CANCELLED' && detail?.reason?.startsWith('Tab switched')) {
-        if (this._agentUI) {
-          this._agentUI.hideProgress();
-          this._agentUI.hideStatusBar();
+        if (rt.ui) {
+          rt.ui.hideProgress();
+          rt.ui.hideStatusBar();
         }
         return;
       }
@@ -6568,36 +6986,36 @@ class SNNSidePanel {
       // Every active state gets a chat entry so the user can
       // see the full agent workflow as a scrollable history.
       if (newState !== 'IDLE' && newState !== 'CANCELLED') {
-        if (this._agentUI) this._agentUI.addStatusEntry(newState, detail);
+        if (rt.ui) rt.ui.addStatusEntry(newState, detail);
       }
 
       // Terminal states — add a closing entry so the run is clearly bookended
       if ((newState === 'IDLE' && prevState !== 'IDLE') ||
           (newState === 'CANCELLED' && prevState !== 'CANCELLED')) {
-        if (this._agentUI) this._agentUI.addStatusEntry(newState, detail);
+        if (rt.ui) rt.ui.addStatusEntry(newState, detail);
       }
 
       // Cleanup on terminal states
       if (newState === 'IDLE' || newState === 'CANCELLED') {
-        if (this._agentUI) {
-          this._agentUI.hideProgress();
-          this._agentUI.hideStatusBar();
+        if (rt.ui) {
+          rt.ui.hideProgress();
+          rt.ui.hideStatusBar();
         }
       }
     };
 
     // ── Progress callback ──────────────────────────────────────
-    this._agentLoop.onProgress = (step, total, description) => {
-      if (this._agentUI) this._agentUI.renderProgress(step, total, description);
+    rt.loop.onProgress = (step, total, description) => {
+      if (rt.ui) rt.ui.renderProgress(step, total, description);
     };
 
     // ── Error callback ─────────────────────────────────────────
-    this._agentLoop.onError = (errorData) => {
-      if (this._agentUI) this._agentUI.renderErrorCard(errorData);
+    rt.loop.onError = (errorData) => {
+      if (rt.ui) rt.ui.renderErrorCard(errorData);
     };
 
     // ── Result callback ───────────────────────────────────────
-    this._agentLoop.onResult = (resultData) => {
+    rt.loop.onResult = (resultData) => {
       if (resultData.type === 'action_results' && resultData.results) {
         // The final LLM response (saved by sendMessage) already
         // summarizes the actions in proper Markdown.  Don't push a
@@ -6607,17 +7025,19 @@ class SNNSidePanel {
     };
 
     // ── Reasoning callback ─────────────────────────────────────
-    this._agentLoop.onReasoning = (text, iteration) => {
-      if (this._agentUI) {
-        this._agentUI.addReasoningEntry(text, iteration);
+    rt.loop.onReasoning = (text, iteration) => {
+      if (rt.ui) {
+        rt.ui.addReasoningEntry(text, iteration);
       }
     };
 
     // ── Live streaming callbacks ───────────────────────────────
-    this._agentLoop.onStreamText = (text) => this._onAgentStreamText(text);
-    this._agentLoop.onStreamReasoning = (text) => this._onAgentStreamReasoning(text);
-    this._agentLoop.onStreamEnd = (info) => this._onAgentStreamEnd(info);
+    rt.loop.onStreamText = (text) => this._onAgentStreamText(text, rt);
+    rt.loop.onStreamReasoning = (text) => this._onAgentStreamReasoning(text, rt);
+    rt.loop.onStreamEnd = (info) => this._onAgentStreamEnd(info, rt);
+  }
 
+  _initErrorHandlers() {
     // ── Error retry handlers ───────────────────────────────────
     // Re-send the last user message verbatim. Previously this only showed
     // a toast and did nothing, which is exactly the silent-failure the
